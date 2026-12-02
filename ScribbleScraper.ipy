@@ -1,0 +1,200 @@
+import cloudscraper # Import cloudscraper instead of requests
+from bs4 import BeautifulSoup
+import csv
+import time
+import random
+from fake_useragent import UserAgent
+from urllib.parse import urljoin
+import time
+
+# Constants ========================================================
+users = UserAgent()
+BASE_URL = "https://www.scribblehub.com/series-finder/?sf=1&sort=ratings&order=asc&pg="
+scraper = cloudscraper.create_scraper()
+FETCHRETRIES = 4
+pages = 10
+CSVFile = "Bad_Stories.csv"
+allRatings = ['star-rating One', 'star-rating Two', 'star-rating Three', 
+              'star-rating Four', 'star-rating Five']
+BASE_PAGE = 232
+
+
+# Helper Functions =================================================
+
+# normal distribution returns 1 if the variate generated as a negative value
+def NoNegativeVariates(mean, deviation):
+    x = random.normalvariate(mean, deviation)
+    if x <= 0:
+        x = 1
+    return x
+
+
+# Uses NoNegativeVariates to get a more random and "human"
+# change in sleep time between url fetches 
+def SleepRanTime(mean, deviation):
+    x = 5 + NoNegativeVariates(mean, deviation)
+    print(f"Sleeping for {x} seconds")
+    time.sleep(x)
+    return 
+
+
+# Tests to see if the scraper can fetch the next url
+# tries a certain number of times before returning None and prints failed to fetch
+def FetchUrl(url, FETCHRETRIES, header):
+    for attempt in range(FETCHRETRIES):
+        try:
+            response = scraper.get(url, headers=header, timeout=20)
+            response.raise_for_status()
+            return response
+        except Exception as e:
+            print(f"[Retry {attempt+1}/{FETCHRETRIES}] Error fetching {url}: {e}")
+            SleepRanTime(12, 3)
+    print(f"Failed to fetch {url} after {FETCHRETRIES} attempts.")
+    return None 
+
+
+#Scrape the links to the stories from the main page
+def ScrapeP1(csvFile, page, header):
+    url = page
+    response = FetchUrl(url, FETCHRETRIES,header)
+    if response == None:
+        print(f"Unable to connect to page {page}, skipping it!")
+        return
+    soup = BeautifulSoup(response.text, 'html.parser')
+    htmlBox = soup.find_all('div', class_="search_main_box")
+    links = []
+
+    #Go to the all the search boxes and scrape their links
+    for box in htmlBox:
+        try:
+            refBox = box
+            link = refBox.find('a')
+            link = link['href'].strip()
+
+            print(link)
+            links.append(link)
+
+        except Exception as e:
+            print(f"Skipping an entry on page {page} due to: {e}")
+
+    return links
+
+
+#Scrape the main story page (Has links to all the chapters)
+def ScrapeP2(csvFile, storyLink, header):
+    print(f"Fetching Story: {storyLink}")
+    SleepRanTime(12, 3)
+    url = storyLink
+    #Check to make sure you can go to url and skip if you cannot
+    response = FetchUrl(url, FETCHRETRIES, header)
+    if response == None:
+        print(f"Unable to connect to page {url}, skipping it!")
+        return
+    soup = BeautifulSoup(response.text, 'html.parser')
+    htmlBox = soup.find_all('a', class_="toc_a")
+    chapterLinks = []
+
+    #get all the boxes that have the links to other chapters
+    for box in htmlBox:
+        try: #try to grab the chapter links from those boxes
+            refBox = box
+            chapLink = refBox['href'].strip()
+            chapterLinks.append(chapLink)
+        except Exception as e:
+            print(f"Skipping a chapter on page {url} due to: {e}")
+    
+    #Only take the first 10 links since we just want 10 samples
+    tenLinks = chapterLinks[:10]
+    for oneLink in tenLinks:
+        #Go the next layer in the scraper
+        ScrapeP3(csvFile, oneLink, header)
+
+
+#This layer scrapes the chapters of the story
+def ScrapeP3(csvFile, chapterLink, header):
+    url = chapterLink 
+    print(f"Scraping: {url}")
+    SleepRanTime(20, 4)
+
+    response = FetchUrl(url, FETCHRETRIES, header)
+    if response == None:
+        print(f"Unable to connect to page {url}, skipping it!")
+        return
+    
+    try: 
+        #Find the main body text boxes
+        soup = BeautifulSoup(response.text, 'html.parser')
+        htmlBox = soup.find('div', class_="chp_raw")
+
+        #Get all the text in the boxes and join them
+        pBoxes = htmlBox.find_all('p')
+        texts = [p.get_text(strip=True) for p in pBoxes]
+        fullText = '\n'.join(texts)
+
+        #Split it and only take the first 2000 words
+        words = fullText.split()
+        words = words[:2000]
+        #Put the spaces back 
+        truncatedText = ' '.join(words)
+
+        #Write to csv file now so that if the scraper crashes the data is 
+        #saved 
+        csvFile.writerow({
+            "text": truncatedText,
+            "label": "Bad"
+        })
+    except Exception as e:
+        print(f"Error with scraping chapter {chapterLink}, skipping it!")
+
+
+
+
+# Main function ========================
+def Scraper(pages):
+    #Timer to keep track of how long scraper has been running
+    startTime = time.time()
+    with open(CSVFile, "w", newline='', encoding='utf-8') as file:
+        csvFile = csv.DictWriter(file, fieldnames=["text", "label"])
+        csvFile.writeheader()
+        allLinks = []
+
+        header = {"User-Agent": users.random}
+        print(f"User agent being used for story link acquisition: {header}")
+
+        # Run through each list pages (each page has a list of stories)
+        # Generate a list of links to stories
+        for page in range(pages):
+            endTime = time.time()
+            print(f"Elapsed time: {endTime - startTime}")
+            pageUrl = BASE_URL + f"{page+BASE_PAGE}"
+            linkBatch = ScrapeP1(csvFile,pageUrl, header)
+
+            for link in linkBatch: 
+                allLinks.append(link)
+            SleepRanTime(10, 3)
+
+        #Print list of links before duplicate removal
+        for storyLink in allLinks:
+            print(storyLink)
+        print("Total number of links pre-duplicate removal: ")
+        print(len(allLinks))
+        SleepRanTime(10, 3)
+
+        #Remove duplicate links (occurs since website list is always updating)
+        allLinks = list(set(allLinks))
+        print("Total number of links after duplicate removal: ")
+        print(len(allLinks))
+
+        for storyLink in allLinks:
+            endTime = time.time()
+            print(f"Elapsed time: {endTime - startTime}")
+            header = {"User-Agent": users.random}
+            print(f"Using agent {header} for story {storyLink}")
+            #Go to second layer of the scraper 
+            ScrapeP2(csvFile, storyLink, header)
+            print(f"Story on {storyLink} has been scrapped!")
+        
+    print(f"\nAll done. Data saved to {CSVFile}")
+
+
+Scraper(pages)

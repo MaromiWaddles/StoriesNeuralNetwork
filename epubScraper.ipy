@@ -1,0 +1,148 @@
+import zipfile
+import os
+from bs4 import BeautifulSoup
+from collections import Counter
+from pathlib import Path
+import csv
+import math
+
+
+epubsPath = 'epubs'
+extractPath = Path('extracted_epub')
+CSVFILE = 'Good_stories.csv'
+NUMEXTRACTIONS = 15
+
+# Extract all the html and xhtml out of the epub to a specific path
+def extract_epub(epub_file):
+    """Extracts the contents of the EPUB file."""
+    with zipfile.ZipFile(epub_file, 'r') as zf:
+        toPath = extractPath / epub_file
+        zf.extractall(toPath)
+    print(f"{epub_file} extracted to 'extracted_epub' folder.")
+    return toPath
+
+
+#Determines how many samples left to get from the current epub
+def CsvConversion(text, extractionsLeft, csvFile):
+    words = text.split()
+
+    #Determine how many samples there are based on the number of words
+    numWords = len(words)/2000
+    totalExtractions= math.floor(numWords)
+    print(f"Splitting into {totalExtractions} chunks")
+
+    #For the total number of samples extract each one until you have enough
+    for i in range(totalExtractions):
+
+        #Set each batch of words
+        batch = words[i*2000:(i+1) * 2000]
+        truncatedText = ' '.join(batch)
+
+        #Write it to the csv
+        csvFile.writerow({
+            "text": truncatedText,
+            "label": 'Good'
+        })
+        #decrement the number of samples needed left
+        extractionsLeft -= 1
+        if extractionsLeft == 0:
+            return extractionsLeft
+    return extractionsLeft
+
+
+# main body text Hueristic =========================================================================
+# determines if the current html is an actual chapter of the epub or not
+def is_chapter(html_file, extractionsLeft, csvFile ,min_word_count=500): 
+    with open(html_file, 'r', encoding='utf-8') as f:
+        html_content = f.read()
+
+    soup = BeautifulSoup(html_content, 'html.parser')
+    allParagraphs = soup.find_all('p')
+
+    #Determine the most frequent class used for the main body text (or if it is just p)
+    #classes = [p.get('class') for p in all_paragraphs if p.get('class')]
+    classes = [tuple(p.get('class')) if p.get('class') else ('NO_CLASS',) for p in allParagraphs]
+
+    # Count all the instances of each class
+    flattenClasses = [cls for sublist in classes for cls in sublist]
+    classCount = Counter(flattenClasses)
+
+    #Get the most common class
+    most_common_class = classCount.most_common(1)
+    if most_common_class:
+        most_common_class = most_common_class[0][0]  
+
+        #htmlBox = soup.find_all('p', class_=most_common_class)
+        #If the most common class is no class, then we know the main body text is just p box
+        if most_common_class == 'NO_CLASS':
+            htmlBox = soup.find_all('p', class_=False)
+        else:
+            htmlBox = soup.find_all('p', class_=most_common_class)
+        
+        if htmlBox:
+            texts = [p.get_text(strip=True) for p in htmlBox]
+            fullText = '\n'.join(texts)
+
+            word_count = len(fullText.split())
+
+            #If there are fewer then a set amount of words, then we know the html is not
+            #a chapter so skip it
+            if word_count < min_word_count:
+                print(f"{html_file} only has {word_count}, skipping it!")
+                return None
+
+            #Otherwise go and extract the samples
+            extractions = CsvConversion(fullText, extractionsLeft, csvFile)
+            return extractions
+        else:
+            print(f"No content found with class {most_common_class} in {html_file}")
+            return None
+    else:
+        print(f"No classes found in {html_file}")
+        return None
+
+
+# Scraper ========================================================================
+def scrape_epub(epub_file, csvFile):
+
+    toPath = extract_epub(epub_file)
+
+    html_files = []
+    for root, dirs, files in os.walk(toPath):
+        for file in files:
+            if file.endswith('.html') or file.endswith('.xhtml'):
+                html_files.append(os.path.join(root, file))
+
+    #Set the number of samples to go for in each epub
+    extractionsLeft = NUMEXTRACTIONS
+
+    #For each html in the list of htmls per epub:
+    for html_file in html_files:
+        prevExtractionsLeft = extractionsLeft
+        #Determine if it is a chapter
+        extractionsLeft = is_chapter(html_file, extractionsLeft, csvFile)
+        #If None is returned, then it is not a chapter so skip it
+        if extractionsLeft == None:
+            extractionsLeft = prevExtractionsLeft
+            continue
+        print(f"Acquired {prevExtractionsLeft- extractionsLeft} samples from chapter {html_file}, from {epub_file}")
+        #If there all the samples have been acquired then break out of the loop 
+        #and stop looking for more samples in the epub
+        if extractionsLeft == 0:
+            break
+
+
+
+# Main function ==================================================================
+
+def EpubToCsv(epubsPath):
+    with open(CSVFILE, "w", newline='', encoding='utf-8') as file:
+        csvFile = csv.DictWriter(file, fieldnames=["text", "label"])
+        csvFile.writeheader()
+
+        folder = Path(epubsPath)
+
+        for epub in folder.glob("*.epub"):
+            scrape_epub(epub, csvFile)
+
+EpubToCsv(epubsPath)
